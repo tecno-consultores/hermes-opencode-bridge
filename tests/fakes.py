@@ -130,7 +130,8 @@ class FakeOpenCode:
     def on_client_message(self, msg: dict[str, Any]) -> None:
         self.received.append(msg)
         if "method" not in msg:
-            waiter = self._waiters.pop(msg.get("id"), None)
+            msg_id = msg.get("id")
+            waiter = self._waiters.pop(msg_id, None) if isinstance(msg_id, str) else None
             if waiter is not None and not waiter.done():
                 waiter.set_result(msg)
             return

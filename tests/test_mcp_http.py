@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -17,7 +18,7 @@ from acp_api import TOOL_NAME, app, handle_call_tool, handle_list_tools, is_auth
 
 pytestmark = pytest.mark.unit
 
-TOKEN = "token-de-prueba-0123456789abcdef"
+TOKEN = "fake-token-prueba-0123456789abcdef"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 MCP_HEADERS = {**AUTH, "Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 INITIALIZE = {
@@ -36,10 +37,10 @@ def _params(name: str, arguments: dict[str, Any] | None) -> types.CallToolReques
 class TestServidorMCP:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["legacy", "auto"])
-    async def test_cliente_mcp_real_lista_y_llama(self, mode: str) -> None:
+    async def test_cliente_mcp_real_lista_y_llama(self, mode: Literal["legacy", "auto"]) -> None:
         """Regresión C6: los handlers tenían la firma de mcp 1.x y fallaban con mcp 2.x."""
         with patch("acp_api.ejecutar_tarea_opencode", new=AsyncMock(return_value="hecho")) as ejecutar:
-            async with Client(mcp_server, mode=mode) as client:  # type: ignore[arg-type]
+            async with Client(mcp_server, mode=mode) as client:
                 tools = await client.list_tools()
                 result = await client.call_tool(TOOL_NAME, {"instruction": "  escribe un test  "})
 
@@ -49,6 +50,20 @@ class TestServidorMCP:
         assert isinstance(result.content[0], types.TextContent)
         assert result.content[0].text == "Status: Success.\nOpenCode Output:\nhecho"
         ejecutar.assert_awaited_once_with("escribe un test")
+
+    @pytest.mark.asyncio
+    async def test_cliente_mcp_con_workdir_valido_e_invalido(self) -> None:
+        with patch("acp_api.ejecutar_tarea_opencode", new=AsyncMock(return_value="ok")) as ejecutar:
+            async with Client(mcp_server, mode="auto") as client:
+                ok_res = await client.call_tool(TOOL_NAME, {"instruction": "compila", "workdir": "backend"})
+                bad_type = await handle_call_tool(None, _params(TOOL_NAME, {"instruction": "x", "workdir": 123}))
+                bad_escape = await client.call_tool(TOOL_NAME, {"instruction": "x", "workdir": "../etc"})
+        assert ok_res.is_error is not True
+        ejecutar.assert_awaited_once_with("compila", "backend")
+        assert bad_type.is_error is True
+        assert "cadena de texto" in bad_type.content[0].text  # type: ignore[union-attr]
+        assert bad_escape.is_error is True
+        assert "escapa" in bad_escape.content[0].text  # type: ignore[union-attr]
 
     @pytest.mark.asyncio
     async def test_list_tools_directo(self) -> None:
@@ -143,6 +158,7 @@ class TestHTTP:
         ):
             response = TestClient(app).get("/mcp/sse", headers=AUTH)
         assert response.status_code == 200
+        assert run.await_args is not None
         assert run.await_args.args[:2] == ("read", "write")
 
     def test_sse_head_no_permitido(self) -> None:
@@ -174,3 +190,101 @@ class TestHTTP:
     def test_docs_enabled(self, monkeypatch: pytest.MonkeyPatch, valor: str, esperado: bool) -> None:
         monkeypatch.setenv("ACP_ENABLE_DOCS", valor)
         assert acp_api.docs_enabled() is esperado
+
+    def test_cabeceras_oshp_y_request_id(self) -> None:
+        client = TestClient(app)
+        custom = client.get("/health", headers={"X-Request-Id": "trace-123_ABC"})
+        assert custom.headers["x-content-type-options"] == "nosniff"
+        assert custom.headers["x-frame-options"] == "DENY"
+        assert custom.headers["cache-control"] == "no-store"
+        assert "default-src 'none'" in custom.headers["content-security-policy"]
+        assert custom.headers["referrer-policy"] == "no-referrer"
+        assert custom.headers["x-request-id"] == "trace-123_ABC"
+        assert "server" not in {k.lower() for k in custom.headers}
+
+        forged = client.get("/health", headers={"X-Request-Id": "invalido con espacios!"})
+        assert forged.headers["x-request-id"] != "invalido con espacios!"
+        assert len(forged.headers["x-request-id"]) == 32
+
+        merged = acp_api._merge_security_headers(
+            [(b"Server", b"uvicorn"), (b"x-frame-options", b"SAMEORIGIN")], "req-manual"
+        )
+        merged_dict = dict(merged)
+        assert b"Server" not in merged_dict and b"server" not in merged_dict
+        assert merged_dict[b"x-frame-options"] == b"SAMEORIGIN"
+        assert merged_dict[b"x-request-id"] == b"req-manual"
+
+    def test_metrics_protegido_por_defecto_y_formato_prometheus(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with TestClient(app) as client:
+            unauth = client.get("/metrics")
+            assert unauth.status_code == 401
+            assert unauth.headers["www-authenticate"] == "Bearer"
+
+            client.get("/health")
+            client.get("/ruta-desconocida-cardinalidad")
+            auth_resp = client.get("/metrics", headers=AUTH)
+            assert auth_resp.status_code == 200
+            assert auth_resp.headers["content-type"].startswith("text/plain; version=0.0.4")
+            assert 'http_requests_total{method="GET",path="/health",status="200"} 1' in auth_resp.text
+            assert 'http_requests_total{method="GET",path="other",status="404"} 1' in auth_resp.text
+            assert "acp_tasks_in_flight 0" in auth_resp.text
+
+            monkeypatch.setenv("METRICS_PUBLIC", "true")
+            pub_resp = client.get("/metrics")
+            assert pub_resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_sse_messages_rechaza_payload_excesivo_y_cabecera_invalida(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MAX_MCP_MESSAGE_BYTES", "1024")
+        client = TestClient(app)
+        big = client.post("/mcp/messages?session_id=00000000000000000000000000000000", content=b"x" * 2048)
+        assert big.status_code == 413
+        assert big.json() == {"detail": "Payload Too Large"}
+
+        # También cubre stream fragmentado sin Content-Length válido y scope no-HTTP en el middleware.
+        sent: list[acp_api.Message] = []
+        chunks = iter([{"type": "http.request", "body": b"a" * 700}, {"type": "http.request", "body": b"b" * 700}])
+
+        async def fake_receive() -> acp_api.Message:
+            return next(chunks)
+
+        async def fake_send(msg: acp_api.Message) -> None:
+            sent.append(msg)
+
+        scope: acp_api.Scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/messages",
+            "headers": [(b"content-length", b"abc")],
+        }
+
+        async def consume_stream(_s: Any, recv: Any, _send: Any) -> None:
+            await recv()
+            await recv()
+
+        with patch.object(acp_api.sse, "handle_post_message", new=consume_stream):
+            await acp_api._sse_messages_app(scope, fake_receive, fake_send)
+        assert sent[0]["status"] == 413
+
+        passthrough = AsyncMock()
+        mw = acp_api.SecurityAndTelemetryMiddleware(passthrough)
+        await mw({"type": "websocket"}, fake_receive, fake_send)
+        passthrough.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_lifespan_configura_estado_y_limpia_al_salir(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MCP_ALLOWED_HOSTS", "acp-orchestrator:*,localhost:*")
+        monkeypatch.setenv("MAX_CONCURRENT_TASKS", "3")
+        with TestClient(app) as client:
+            assert isinstance(app.state.task_semaphore, asyncio.Semaphore)
+            assert acp_api._get_task_semaphore() is app.state.task_semaphore
+            lock_a = acp_api._get_workdir_lock("/workspace/a")
+            assert acp_api._get_workdir_lock("/workspace/a") is lock_a
+            # Dentro de lifespan, SSE aplica dinámicamente MCP_ALLOWED_HOSTS (Host: testserver -> 421).
+            sse_msg_url = "/mcp/messages?session_id=00000000000000000000000000000000"
+            assert client.post(sse_msg_url, json={"jsonrpc": "2.0", "method": "ping"}).status_code == 421
+        assert app.state.task_semaphore is None
+        assert app.state.http_client is None
+        assert app.state.sse_transport is None

@@ -1,5 +1,6 @@
 .idea/
 .vscode/
+.DS_Store
 .buildx-cache/
 .env
 .env.*
@@ -8,26 +9,50 @@
 # Workspace de OpenCode montado por docker-compose.yml
 opencode-workspace/
 
-# Grafo AST local (Graphify)
+# Grafo AST local (Graphify) y metadatos efímeros QA-11X
 graphify-out/
+.agents/.qa-evidence.json
+.agents/.cache/
+.agents/artifacts/
+.agents/backups/
+.agents/proposals/
+.agents/tmp/
 
-# Artefactos de Python, Pruebas y Cobertura
+# Artefactos de Python, Karate, ZAP, SBOM, Pruebas y Cobertura
 __pycache__/
 *.py[cod]
 *$py.class
+.Python
+venv/
 .venv/
+.uv/
+.cache/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
 .tox/
+.nox/
 .coverage
 .coverage.*
 htmlcov/
+coverage_report/
 coverage.xml
+junit.xml
 .mutmut-cache
+.mutmut-cache/
 mutants/
 .hypothesis/
 .schemathesis/
 dist/
 build/
 *.egg-info/
+target/
+tests/bdd/target/
+pacts/
+reports/
+prometheus_data/
+zap-report.*
+sbom.cyclonedx.json*
+sbom-*.cdx.json*
+*.log
+*.11x-backup

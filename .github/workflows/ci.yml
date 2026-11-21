@@ -7,6 +7,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, develop]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,47 +18,63 @@ concurrency:
 
 jobs:
   qa:
-    name: Lint, tipos y pruebas (tox py3.10-3.14)
+    name: Lint, tipos, tox (py3.10-3.14), BATS, SAST, Mutación, Karate BDD y SBOM
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - name: UID del runner para el contenedor sin root
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: UID del runner para contenedores sin root
         run: echo "HOST_UID=$(id -u)" >> "$GITHUB_ENV" && echo "HOST_GID=$(id -g)" >> "$GITHUB_ENV"
-      - name: tox en contenedor efímero
-        run: docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh tox
-      - name: SAST (bandit + pip-audit)
-        run: docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh sast
+      - name: Escaneo de secretos expuestos
+        run: ./scripts/verificar-secretos.sh
+      - name: ShellCheck, shfmt y BATS (scripts Bash)
+        run: |
+          docker compose -f docker-compose.qa.yml --profile bash run --rm -T qa-bash \
+            bash -c "shellcheck -x limpieza.sh scripts/limpieza.sh scripts/qa.sh && shfmt -i 2 -ci -d limpieza.sh scripts/limpieza.sh scripts/qa.sh && bats tests/bash"
+      - name: Matriz tox py3.10-3.14 (Ruff + Mypy strict + Radon Grado A + Pytest >= 95 %)
+        run: docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh tox
+      - name: SAST (Bandit + pip-audit sobre uv.lock)
+        run: docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh sast
       - name: Mutación en paralelo (MSI >= 80 %)
-        run: docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh mutation
+        run: docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh mutation
+      - name: Karate Labs BDD contra API efímera
+        run: |
+          docker compose -f docker-compose.qa.yml up -d --wait api
+          docker compose -f docker-compose.qa.yml --profile bdd run --rm -T karatelabs mvn -B test
+      - name: SBOM CycloneDX (ECMA-424)
+        run: |
+          mkdir -p reports
+          ./scripts/generar-sbom-cyclonedx.sh reports/sbom.cdx.json
       - name: Limpieza
         if: always()
-        run: docker compose -f docker-compose.qa.yml down -v --remove-orphans
+        run: docker compose -f docker-compose.qa.yml --profile "*" down -v --remove-orphans
 
   image:
     name: Build, smoke test y Trivy de la imagen
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
       - name: Build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
           load: true
           push: false
           tags: hermes-opencode-bridge:ci
           build-args: BUILD_DATE=${{ github.event.head_commit.timestamp || github.event.pull_request.updated_at }}
-      - name: Smoke test (importa la app, usuario no root y /health)
+      - name: Smoke test (importa la app, usuario no root, OSHP, /health, /mcp y /metrics)
         run: |
           docker run --rm hermes-opencode-bridge:ci python -c "import acp_api; print(acp_api.__version__)"
           test "$(docker run --rm hermes-opencode-bridge:ci id -u)" != "0"
           trap 'docker rm -f smoke >/dev/null 2>&1 || true' EXIT
-          docker run -d --name smoke -e ACP_API_KEY=ci-token-0123456789abcdef hermes-opencode-bridge:ci
+          docker run -d --name smoke -e ACP_API_KEY=fake-ci-token-0123456789abcdef hermes-opencode-bridge:ci
           for i in $(seq 1 20); do docker exec smoke curl -fsS http://127.0.0.1:8000/health && break; sleep 1; done
-          docker exec smoke curl -fsS http://127.0.0.1:8000/health
+          docker exec smoke curl -fsSi http://127.0.0.1:8000/health | grep -qi "x-content-type-options: nosniff"
+          test "$(docker exec smoke curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/mcp)" = "401"
           test "$(docker exec smoke curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/mcp/sse)" = "401"
+          test "$(docker exec smoke curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/metrics)" = "401"
       - name: Trivy (imagen, HIGH/CRITICAL)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -73,3 +90,25 @@ jobs:
           skip-dirs: .cache
           severity: HIGH,CRITICAL
           exit-code: "1"
+
+  dast-and-load:
+    name: OWASP ZAP DAST y carga Locust (releases y manual)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: UID del runner para contenedores sin root
+        run: echo "HOST_UID=$(id -u)" >> "$GITHUB_ENV" && echo "HOST_GID=$(id -g)" >> "$GITHUB_ENV"
+      - name: Levantar API de QA
+        run: docker compose -f docker-compose.qa.yml up -d --wait api
+      - name: OWASP ZAP DAST
+        run: |
+          mkdir -p reports
+          docker compose -f docker-compose.qa.yml --profile dast run --rm -T zap \
+            sh -c "zap.sh -dir /tmp/.ZAP -cmd -autorun /zap/wrk/zap.yaml"
+      - name: Carga con Locust
+        run: docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh load
+      - name: Limpieza
+        if: always()
+        run: docker compose -f docker-compose.qa.yml --profile "*" down -v --remove-orphans

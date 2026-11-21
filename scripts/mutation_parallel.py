@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
 """Pruebas de mutación en paralelo con puerta de calidad (MSI mínimo).
 
 ``mutmut`` ya lanza un proceso hijo (``fork``) por mutante, pero con el valor por
@@ -9,7 +10,7 @@ E/S simulada de las pruebas asíncronas. Este script:
 - sobresuscribe la CPU (``2 x nproc`` hijos por defecto);
 - opcionalmente reparte las funciones de ``acp_api.py`` en varios procesos
   ``mutmut`` independientes (*shards*), cada uno en una copia aislada del repositorio,
-  para máquinas grandes donde el orquestador único de mutmut sea el cuello de botella;
+  drenando las tuberías ``stdout`` en paralelo con ``ThreadPoolExecutor``;
 - agrega los resultados, lista los sobrevivientes y falla si el MSI es menor al mínimo.
 
 Variables de entorno:
@@ -25,10 +26,11 @@ import ast
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,7 +38,18 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE = "acp_api.py"
 MODULE = "acp_api"
 COPY_IGNORE = shutil.ignore_patterns(
-    "mutants", ".tox", ".git", "graphify-out", "opencode-workspace", "__pycache__", "*.egg-info", ".*_cache"
+    "mutants",
+    ".tox",
+    ".nox",
+    ".git",
+    ".agents",
+    "graphify-out",
+    "opencode-workspace",
+    "reports",
+    "target",
+    "__pycache__",
+    "*.egg-info",
+    ".*_cache",
 )
 PROGRESS = re.compile(r"🎉 (\d+) 🫥 (\d+)\s+⏰ (\d+)\s+🤔 (\d+)\s+🙁 (\d+)\s+🔇 (\d+)")
 RESULT_LINE = re.compile(r"^\s*(\S+__mutmut_\d+): (.+)$")
@@ -47,6 +60,14 @@ class Shard:
     index: int
     patterns: list[str] = field(default_factory=list)
     weight: int = 0
+
+
+@dataclass(frozen=True)
+class MutationConfig:
+    cpus: int
+    shards_wanted: int
+    children: int
+    min_msi: float
 
 
 @dataclass
@@ -77,27 +98,38 @@ class Totals:
         return 100.0 * (self.killed + self.timeout) / self.total if self.total else 0.0
 
 
+def _size(node: ast.AST) -> int:
+    return (getattr(node, "end_lineno", 0) or 0) - (getattr(node, "lineno", 0) or 0) + 1
+
+
+def _method_patterns(cls_node: ast.ClassDef) -> list[tuple[str, int]]:
+    return [
+        (f"{MODULE}.xǁ{cls_node.name}ǁ{item.name}__mutmut_*", _size(item))
+        for item in cls_node.body
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+
+def _node_patterns(node: ast.stmt) -> list[tuple[str, int]]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return [(f"{MODULE}.x_{node.name}__mutmut_*", _size(node))]
+    if isinstance(node, ast.ClassDef):
+        return _method_patterns(node)
+    return []
+
+
 def mutable_functions(source: Path) -> list[tuple[str, int]]:
     """Patrones mutmut (``x_func`` / ``xǁClaseǁmétodo``) con su tamaño en líneas."""
     tree = ast.parse(source.read_text(encoding="utf-8"))
     found: list[tuple[str, int]] = []
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            found.append((f"{MODULE}.x_{node.name}__mutmut_*", _size(node)))
-        elif isinstance(node, ast.ClassDef):
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    found.append((f"{MODULE}.xǁ{node.name}ǁ{item.name}__mutmut_*", _size(item)))
+        found.extend(_node_patterns(node))
     return found
-
-
-def _size(node: ast.AST) -> int:
-    return (getattr(node, "end_lineno", 0) or 0) - (getattr(node, "lineno", 0) or 0) + 1
 
 
 def balance(functions: list[tuple[str, int]], shards: int) -> list[Shard]:
     """Reparto voraz por tamaño (LPT) para equilibrar la carga entre shards."""
-    buckets = [Shard(i) for i in range(shards)]
+    buckets = [Shard(i) for i in range(max(1, shards))]
     for pattern, weight in sorted(functions, key=lambda f: f[1], reverse=True):
         target = min(buckets, key=lambda b: b.weight)
         target.patterns.append(pattern)
@@ -108,7 +140,7 @@ def balance(functions: list[tuple[str, int]], shards: int) -> list[Shard]:
 def launch(shard: Shard, workdir: Path, children: int) -> subprocess.Popen[str]:
     shutil.copytree(ROOT, workdir, ignore=COPY_IGNORE)
     env = {**os.environ, "COVERAGE_FILE": str(workdir / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1"}
-    return subprocess.Popen(  # noqa: S603 - comando fijo, sin shell
+    return subprocess.Popen(  # noqa: S603 # nosec B603, B607
         ["mutmut", "run", "--max-children", str(children), *shard.patterns],  # noqa: S607
         cwd=workdir,
         env=env,
@@ -118,50 +150,76 @@ def launch(shard: Shard, workdir: Path, children: int) -> subprocess.Popen[str]:
     )
 
 
-def collect(shard: Shard, workdir: Path, output: str, totals: Totals) -> bool:
-    matches = PROGRESS.findall(output.replace("\r", "\n"))
-    if not matches:
-        print(f"[shard {shard.index}] sin resultados de mutmut:\n{output[-2000:]}", file=sys.stderr)
-        return False
-    totals.add(tuple(int(n) for n in matches[-1]))
-    results = subprocess.run(
+def _parse_pending_line(line: str) -> str | None:
+    match = RESULT_LINE.match(line)
+    if match and match.group(2).strip() != "not checked":
+        return f"{match.group(1)}: {match.group(2)}"
+    return None
+
+
+def _read_pending_mutants(workdir: Path) -> list[str]:
+    results = subprocess.run(  # nosec B603, B607
         ["mutmut", "results"],  # noqa: S607
         cwd=workdir,
         capture_output=True,
         text=True,
         check=False,
     )
-    for line in results.stdout.splitlines():
-        match = RESULT_LINE.match(line)
-        # Cada shard ve los mutantes de los demás como "not checked": se ignoran.
-        if match and match.group(2).strip() != "not checked":
-            totals.pending.append(f"{match.group(1)}: {match.group(2)}")
+    parsed = (_parse_pending_line(line) for line in results.stdout.splitlines())
+    return [entry for entry in parsed if entry is not None]
+
+
+def collect(shard: Shard, workdir: Path, output: str, totals: Totals) -> bool:
+    matches = PROGRESS.findall(output.replace("\r", "\n"))
+    if not matches:
+        print(f"[shard {shard.index}] sin resultados de mutmut:\n{output[-2000:]}", file=sys.stderr)
+        return False
+    totals.add(tuple(int(n) for n in matches[-1]))
+    totals.pending.extend(_read_pending_mutants(workdir))
     return True
 
 
-def main() -> int:
-    cpus = os.cpu_count() or 4
-    # Un valor vacío (p. ej. interpolado por docker compose) equivale a "no definido".
-    shards_wanted = max(1, int(os.environ.get("MUTATION_SHARDS") or 1))
-    children = int(os.environ.get("MUTATION_CHILDREN") or max(2, (2 * cpus) // shards_wanted))
-    min_msi = float(os.environ.get("MUTATION_MIN_MSI") or 80)
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    return int(raw) if raw else default
 
-    shards = balance(mutable_functions(ROOT / SOURCE), shards_wanted)
-    print(f"Mutación paralela: {len(shards)} shards x {children} hijos ({cpus} CPU)")
-    start = time.monotonic()
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else default
+
+
+def load_config() -> MutationConfig:
+    cpus = os.cpu_count() or 4
+    shards_wanted = max(1, _env_int("MUTATION_SHARDS", 1))
+    default_children = max(2, (2 * cpus) // shards_wanted)
+    children = max(1, _env_int("MUTATION_CHILDREN", default_children))
+    min_msi = _env_float("MUTATION_MIN_MSI", 80.0)
+    return MutationConfig(cpus=cpus, shards_wanted=shards_wanted, children=children, min_msi=min_msi)
+
+
+def _communicate_proc(item: tuple[Shard, Path, subprocess.Popen[str]]) -> tuple[Shard, Path, str]:
+    shard, workdir, proc = item
+    output, _ = proc.communicate()
+    return shard, workdir, output
+
+
+def run_shards(shards: list[Shard], children: int) -> tuple[Totals, bool]:
+    totals = Totals()
+    if not shards:
+        return totals, False
     base = Path(tempfile.mkdtemp(prefix="mutmut-shards-"))
     try:
-        procs = [(s, base / f"shard-{s.index}") for s in shards]
-        running = [(s, wd, launch(s, wd, children)) for s, wd in procs]
-        totals = Totals()
-        ok = True
-        for shard, workdir, proc in running:
-            output, _ = proc.communicate()
-            ok = collect(shard, workdir, output, totals) and ok
+        running = [(s, base / f"shard-{s.index}", launch(s, base / f"shard-{s.index}", children)) for s in shards]
+        with ThreadPoolExecutor(max_workers=len(running)) as pool:
+            drained = list(pool.map(_communicate_proc, running))
+        outcomes = [collect(shard, wd, out, totals) for shard, wd, out in drained]
+        return totals, all(outcomes)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
-    elapsed = time.monotonic() - start
+
+def _print_summary(totals: Totals, elapsed: float, min_msi: float) -> None:
     print(
         f"\nTotal {totals.total} mutantes en {elapsed:.0f}s | 🎉 muertos {totals.killed} | ⏰ timeout {totals.timeout}"
         f" | 🙁 sobrevivientes {totals.survived} | 🫥 sin tests {totals.no_tests}"
@@ -170,7 +228,16 @@ def main() -> int:
     for line in sorted(totals.pending):
         print(f"    {line}")
     print(f"MSI: {totals.msi:.1f} % (mínimo {min_msi:.0f} %)")
-    return 0 if ok and totals.msi >= min_msi else 1
+
+
+def main() -> int:
+    cfg = load_config()
+    shards = balance(mutable_functions(ROOT / SOURCE), cfg.shards_wanted)
+    print(f"Mutación paralela: {len(shards)} shards x {cfg.children} hijos ({cfg.cpus} CPU)")
+    start = time.monotonic()
+    totals, ok = run_shards(shards, cfg.children)
+    _print_summary(totals, time.monotonic() - start, cfg.min_msi)
+    return 0 if ok and totals.msi >= cfg.min_msi else 1
 
 
 if __name__ == "__main__":

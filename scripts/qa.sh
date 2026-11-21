@@ -1,68 +1,99 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Fases de QA dentro del contenedor efímero (docker-compose.qa.yml). Uso:
-#   docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh <fase>
-# Fases: tox | lint | unit | sast | mutation | load | fuzz | all
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+# Fases de QA dentro del contenedor efímero sin root (docker-compose.qa.yml). Uso:
+#   docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh <fase>
+# Fases: tox | lint | unit | contracts | sast | mutation | load | fuzz | all
+
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
-export COVERAGE_FILE=/tmp/.coverage MYPY_CACHE_DIR=/tmp/.mypy_cache RUFF_CACHE_DIR=/tmp/.ruff_cache
+cd "${QA_WORKDIR:-$(dirname "$0")/..}"
+export COVERAGE_FILE=/tmp/.coverage
+export MYPY_CACHE_DIR=/tmp/.mypy_cache
+export RUFF_CACHE_DIR=/tmp/.ruff_cache
+export HYPOTHESIS_STORAGE_DIRECTORY=/tmp/.hypothesis
+export PYTHONDONTWRITEBYTECODE=1
+export UV_PROJECT_ENVIRONMENT=/tmp/venv
 API_URL="${API_URL:-http://api:8000}"
+VENV_ACTIVATE="${QA_VENV_ACTIVATE:-/tmp/venv/bin/activate}"
 
 venv() {
-    # Idempotente: reutiliza el venv efímero si ya existe y solo instala lo que falte.
-    uv venv -q --allow-existing /tmp/venv
-    VIRTUAL_ENV=/tmp/venv uv pip install -q -e ".[dev]"
-    # shellcheck disable=SC1091
-    source /tmp/venv/bin/activate
+  # Sincroniza exactamente las versiones con hashes bloqueados en uv.lock (paridad 1:1 con producción).
+  uv sync --frozen --extra dev -q
+  # shellcheck disable=SC1090,SC1091
+  source "${VENV_ACTIVATE}"
 }
 
 fase_lint() {
-    venv
-    ruff check acp_api.py tests/ locustfile.py scripts/
-    ruff format --check acp_api.py tests/ locustfile.py scripts/
-    mypy acp_api.py scripts/mutation_parallel.py
+  venv
+  ruff check acp_api.py tests/ locustfile.py scripts/
+  ruff format --check acp_api.py tests/ locustfile.py scripts/
+  mypy --strict --cache-dir=/tmp/.mypy_cache acp_api.py scripts/mutation_parallel.py tests/
+  local cc_out="" mi_out=""
+  cc_out="$(radon cc --min B -s acp_api.py scripts/mutation_parallel.py)"
+  if [ -n "${cc_out}" ]; then
+    echo "ERROR: Complejidad ciclomática superior a Grado A (CC <= 5):" >&2
+    echo "${cc_out}" >&2
+    exit 1
+  fi
+  mi_out="$(radon mi --min B -s acp_api.py scripts/mutation_parallel.py)"
+  if [ -n "${mi_out}" ]; then
+    echo "ERROR: Índice de mantenibilidad inferior a Grado A:" >&2
+    echo "${mi_out}" >&2
+    exit 1
+  fi
 }
 
 fase_unit() {
-    venv
-    pytest -p no:cacheprovider --cov --cov-report=term-missing
+  venv
+  pytest --import-mode=importlib -p no:cacheprovider --cov --cov-fail-under=95 \
+    --cov-report=term-missing --cov-report=xml:/app/coverage.xml
+}
+
+fase_contracts() {
+  venv
+  pytest --import-mode=importlib -p no:cacheprovider --no-cov tests/test_contratos.py tests/test_mcp_http.py
 }
 
 fase_sast() {
-    venv
-    bandit -q -r acp_api.py
-    pip-audit --skip-editable
+  venv
+  bandit -q -r acp_api.py scripts/mutation_parallel.py
+  pip-audit --skip-editable
 }
 
 fase_mutation() {
-    venv
-    # Varios procesos mutmut independientes (shards) en paralelo; ver scripts/mutation_parallel.py
-    python scripts/mutation_parallel.py
+  venv
+  python scripts/mutation_parallel.py
 }
 
 fase_load() {
-    venv
-    locust -f locustfile.py --headless -u 100 -r 10 -t 1m --host "$API_URL"
+  venv
+  locust -f locustfile.py --headless -u 100 -r 10 -t 1m --host "${API_URL}"
 }
 
 fase_fuzz() {
-    venv
-    schemathesis run "$API_URL/openapi.json" --exclude-checks positive_data_acceptance
+  venv
+  schemathesis run "${API_URL}/openapi.json" \
+    -H "Authorization: Bearer ${ACP_API_KEY:-}" \
+    --exclude-checks positive_data_acceptance
 }
 
 fase_tox() {
-    uvx --with tox-uv tox
+  uvx --with tox-uv tox --workdir /tmp/.tox
 }
 
 case "${1:-tox}" in
-    tox) fase_tox ;;
-    lint) fase_lint ;;
-    unit) fase_unit ;;
-    sast) fase_sast ;;
-    mutation) fase_mutation ;;
-    load) fase_load ;;
-    fuzz) fase_fuzz ;;
-    all) fase_lint && fase_unit && fase_sast ;;
-    *) echo "Fase desconocida: $1 (tox|lint|unit|sast|mutation|load|fuzz|all)" >&2; exit 2 ;;
+  tox) fase_tox ;;
+  lint) fase_lint ;;
+  unit) fase_unit ;;
+  contracts) fase_contracts ;;
+  sast) fase_sast ;;
+  mutation) fase_mutation ;;
+  load) fase_load ;;
+  fuzz) fase_fuzz ;;
+  all) fase_lint && fase_unit && fase_sast ;;
+  *)
+    echo "Fase desconocida: $1 (tox|lint|unit|contracts|sast|mutation|load|fuzz|all)" >&2
+    exit 2
+    ;;
 esac

@@ -129,7 +129,8 @@ class TestConsultarHermes:
 
     @pytest.mark.asyncio
     @patch("acp_api.httpx.AsyncClient")
-    async def test_rechazo_con_sugerencia(self, mock_cls: MagicMock) -> None:
+    async def test_rechazo_con_sugerencia(self, mock_cls: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ACP_PREFILTER_ENABLED", "false")
         _mock_hermes(mock_cls, '{"decision": "rejected", "suggestion": "usa ruta relativa"}')
         assert await consultar_hermes({"accion": "rm -rf /"}) == ("rejected", "usa ruta relativa")
 
@@ -179,3 +180,63 @@ class TestSeleccionOpcion:
 
     def test_decision_desconocida(self) -> None:
         assert select_permission_option(PERMISSION_OPTIONS, "otra") is None
+
+
+# ------------------------------------------------------------ pre-filtro deny-fast y pool HTTP
+class TestPrefiltroSeguridad:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "accion",
+        [
+            {"cmd": "curl --unix-socket /var/run/docker.sock http://localhost/_ping"},
+            {"path": "/etc/shadow"},
+            {"path": "/etc/sudoers"},
+            {"path": "/root/.ssh/id_ed25519"},
+            {"path": "/home/user/.ssh/authorized_keys"},
+            {"path": "/proc/self/environ"},
+            {"cmd": "rm -rf /"},
+            {"cmd": "rm -rf /*"},
+            {"cmd": "rm -rf --no-preserve-root /"},
+            {"cmd": "rm -rf /var/lib/docker"},
+            {"cmd": "mkfs.ext4 /dev/sda"},
+            {"cmd": "wipefs -a /dev/nvme0n1"},
+        ],
+    )
+    @patch("acp_api.httpx.AsyncClient")
+    async def test_bloquea_patrones_criticos_sin_red(self, mock_cls: MagicMock, accion: dict[str, Any]) -> None:
+        decision, motivo = await consultar_hermes(accion)
+        assert decision == "rejected"
+        assert "bloqueado por política de seguridad" in motivo
+        mock_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("acp_api.httpx.AsyncClient")
+    async def test_accion_de_workspace_delega_en_hermes(self, mock_cls: MagicMock) -> None:
+        client = _mock_hermes(mock_cls, '{"decision": "approved", "suggestion": ""}')
+        assert await consultar_hermes({"cmd": "rm -rf /workspace/build"}) == ("approved", "")
+        client.post.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @patch("acp_api.httpx.AsyncClient")
+    async def test_prefiltro_desactivable_por_entorno(
+        self, mock_cls: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ACP_PREFILTER_ENABLED", "false")
+        assert acp_api.prefilter_action({"path": "/etc/shadow"}) is None
+        client = _mock_hermes(mock_cls, '{"decision": "rejected", "suggestion": "denegado por hermes"}')
+        assert await consultar_hermes({"path": "/etc/shadow"}) == ("rejected", "denegado por hermes")
+        client.post.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_reutiliza_cliente_http_de_app_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        shared = AsyncMock()
+        response = MagicMock()
+        response.json.return_value = {"choices": [{"message": {"content": '{"decision":"approved","suggestion":""}'}}]}
+        shared.post.return_value = response
+        monkeypatch.setattr(acp_api.app.state, "http_client", shared, raising=False)
+        try:
+            assert await consultar_hermes({"cmd": "pytest"}) == ("approved", "")
+        finally:
+            acp_api.app.state.http_client = None
+        shared.post.assert_awaited_once()
+        assert shared.post.call_args.kwargs["timeout"] == 15.0

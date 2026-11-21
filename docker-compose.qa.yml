@@ -1,22 +1,28 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Entorno de QA efímero y sin root (Rule Zero). Ejemplos:
-#   docker compose -f docker-compose.qa.yml run --rm test                      # tox (py3.10-3.14)
-#   docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh sast
-#   docker compose -f docker-compose.qa.yml up -d api                          # para load / fuzz
-# Use HOST_UID/HOST_GID si su usuario no es 1000:1000 (export HOST_UID=$(id -u) HOST_GID=$(id -g)).
+# Entorno de QA efímero y sin root (Rule Zero — Estándar QA-11X). Ejemplos:
+#   make qa-lint | make qa-unit | make qa-bdd | make qa-mutation | make qa-sbom
+#   docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh tox
 
 x-qa-base: &qa-base
   image: sinfallas/base-python-uv:3.13
   pull_policy: missing
   user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+  security_opt:
+    - no-new-privileges:true
   environment: &qa-env
     TZ: America/Caracas
     HOME: /tmp
+    PYTHONDONTWRITEBYTECODE: "1"
     UV_CACHE_DIR: /cache/uv
     UV_PYTHON_INSTALL_DIR: /cache/python
-    HERMES_API_KEY: ${HERMES_API_KEY:-fake_test_key}
+    UV_PROJECT_ENVIRONMENT: /tmp/venv
+    COVERAGE_FILE: /tmp/.coverage
+    MYPY_CACHE_DIR: /tmp/.mypy_cache
+    RUFF_CACHE_DIR: /tmp/.ruff_cache
+    HYPOTHESIS_STORAGE_DIRECTORY: /tmp/.hypothesis
+    HERMES_API_KEY: ${HERMES_API_KEY:-fake-hermes-key-0123456789abcdef}
     HERMES_API_URL: ${HERMES_API_URL:-http://hermes:8642/v1/chat/completions}
-    ACP_API_KEY: ${ACP_API_KEY:-qa-token-0123456789abcdef0123456789abcdef}
+    ACP_API_KEY: ${ACP_API_KEY:-fake-acp-token-0123456789abcdef}
     MUTATION_SHARDS: ${MUTATION_SHARDS:-1}
     MUTATION_CHILDREN: ${MUTATION_CHILDREN:-}
     MUTATION_MIN_MSI: ${MUTATION_MIN_MSI:-80}
@@ -36,6 +42,8 @@ services:
     image: sinfallas/base-python-uv:3.13
     pull_policy: missing
     user: "0:0"
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - qa-cache:/cache
     command: ["sh", "-c", "mkdir -p /cache/uv /cache/python && chmod -R a+rwX /cache"]
@@ -48,8 +56,8 @@ services:
     hostname: api
     environment:
       <<: *qa-env
-      ACP_ENABLE_DOCS: "true"  # expone /openapi.json para la fase de fuzzing
-    command: bash -c "uv venv -q /tmp/venv && VIRTUAL_ENV=/tmp/venv uv pip install -q -e . && /tmp/venv/bin/uvicorn acp_api:app --host 0.0.0.0 --port 8000"
+      ACP_ENABLE_DOCS: "true" # expone /openapi.json para la fase de fuzzing y validación QA
+    command: bash -c "uv sync --frozen --no-dev -q && exec /tmp/venv/bin/uvicorn acp_api:app --host 0.0.0.0 --port 8000 --no-access-log"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
       start_period: 60s
@@ -65,6 +73,67 @@ services:
       <<: *qa-env
       UV_PYTHON_DOWNLOADS: automatic
     command: ["./scripts/qa.sh", "tox"]
+
+  qa-bash:
+    image: sinfallas/base-bash-qa@sha256:2d1f579e20ef384e85da839304dbae2d28231fcdc893c21cbe79861b44d675a7
+    container_name: acp_qa_bash
+    hostname: qa_bash
+    pull_policy: missing
+    profiles: ["bash"]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: America/Caracas
+      HOME: /tmp
+    volumes:
+      - .:/app
+    working_dir: /app
+    networks:
+      - qa-net
+    command: ["bash", "-c", "shellcheck -x limpieza.sh scripts/limpieza.sh scripts/qa.sh && bats tests/bash"]
+
+  karatelabs:
+    image: sinfallas/karatelabs:1.5.1@sha256:a9a52ca9c5491ab39b64f0b4fdc3dea879c2213c9bc995be58d6cd4b9a80cc89
+    container_name: acp_qa_karate
+    hostname: karatelabs
+    pull_policy: missing
+    profiles: ["bdd"]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      API_BASE_URL: ${API_BASE_URL:-http://api:8000}
+      ACP_API_KEY: ${ACP_API_KEY:-fake-acp-token-0123456789abcdef}
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./tests/bdd:/app/src/test/java/examples/test:ro
+    networks:
+      - qa-net
+    command: ["mvn", "-B", "test"]
+
+  zap:
+    image: zaproxy/zap-stable:2.15.0@sha256:8dc78e39fafc3281ac2cf54eab05c3ea02721a1ea58f1c135f981a57f4e218b1
+    container_name: acp_qa_zap
+    hostname: zap
+    pull_policy: missing
+    profiles: ["dast"]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HOME: /tmp
+      _JAVA_OPTIONS: -Duser.home=/tmp
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - .:/zap/wrk:ro
+      - ./reports:/reports:rw
+    networks:
+      - qa-net
+    command: ["sh", "-c", "zap.sh -dir /tmp/.ZAP -cmd -autorun /zap/wrk/zap.yaml"]
 
 networks:
   qa-net:

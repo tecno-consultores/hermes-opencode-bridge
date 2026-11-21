@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+# Configuración de Trivy para hermes-opencode-bridge (Estándar QA 11X)
+ignorefile: .trivyignore.yaml
+scan:
+  skip-dirs:
+    - "**/node_modules"
+    - "**/.git"
+    - "**/dist"
+    - "**/target"
+    - "**/graphify-out"
+    - "**/vendor"
+    - "**/.venv"
+    - "**/mutants"
+    - "**/.tox"
+    - "**/.cache"
+    - "**/opencode-workspace"

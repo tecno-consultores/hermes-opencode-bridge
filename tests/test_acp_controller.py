@@ -228,3 +228,111 @@ class TestEjecutarTarea:
         resultados = await asyncio.gather(*(ejecutar_tarea_opencode(f"t{i}") for i in range(3)))
         assert resultados == ["t0", "t1", "t2"]
         assert maximo == 1
+
+    @pytest.mark.asyncio
+    async def test_aislamiento_por_workdir_y_paralelismo_entre_directorios(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Decision #5: mismo workdir se serializa; distintos workdir corren en paralelo."""
+        monkeypatch.setenv("MAX_CONCURRENT_TASKS", "2")
+        activos_por_dir: dict[str, int] = {}
+        max_mismo_dir = 0
+        activos_totales = 0
+        max_totales = 0
+
+        async def fake_run(self: OpenCodeRPCController) -> str:
+            nonlocal max_mismo_dir, activos_totales, max_totales
+            activos_totales += 1
+            max_totales = max(max_totales, activos_totales)
+            activos_por_dir[self.workspace] = activos_por_dir.get(self.workspace, 0) + 1
+            max_mismo_dir = max(max_mismo_dir, activos_por_dir[self.workspace])
+            await asyncio.sleep(0.02)
+            activos_por_dir[self.workspace] -= 1
+            activos_totales -= 1
+            return self.workspace
+
+        monkeypatch.setattr(OpenCodeRPCController, "run", fake_run)
+        res = await asyncio.gather(
+            ejecutar_tarea_opencode("a1", workdir="proj-a"),
+            ejecutar_tarea_opencode("a2", workdir="proj-a"),
+            ejecutar_tarea_opencode("b1", workdir="proj-b"),
+        )
+        assert list(res) == ["/workspace/proj-a", "/workspace/proj-a", "/workspace/proj-b"]
+        assert max_mismo_dir == 1
+        assert max_totales == 2
+
+
+class TestMultiTurnoYNoBloqueo:
+    @pytest.mark.asyncio
+    async def test_une_rondas_con_doble_salto_y_acota_max_output_chars(
+        self, hermes: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Decision #4: rondas multi-turno separadas por \\n\\n y acotadas por MAX_OUTPUT_CHARS."""
+        hermes.return_value = ("rejected", "corrige")
+        monkeypatch.setenv("MAX_FEEDBACK_ROUNDS", "1")
+        agent = FakeOpenCode(chunks=("Ronda", " texto"), permissions_per_prompt=1)
+        with _spawn(agent):
+            salida = await OpenCodeRPCController("x").run()
+        assert salida == "Ronda texto\n\nRonda texto"
+
+        monkeypatch.setenv("MAX_OUTPUT_CHARS", "8")
+        ctrl = OpenCodeRPCController("x")
+        ctrl._append_output_chunk("")
+        ctrl._append_output_chunk("12345")
+        ctrl._append_output_chunk("67890")
+        ctrl._append_output_chunk("extra")
+        assert ctrl.respuesta_final == "12345678"
+
+    @pytest.mark.asyncio
+    async def test_read_loop_no_se_bloquea_mientras_hermes_audita(self) -> None:
+        """Regresión §1.1: _read_loop sigue drenando stdout durante consultar_hermes."""
+        entered_audit = asyncio.Event()
+        release_audit = asyncio.Event()
+
+        async def slow_hermes(_accion: dict[str, Any]) -> tuple[str, str]:
+            entered_audit.set()
+            await release_audit.wait()
+            return "approved", ""
+
+        agent = FakeOpenCode(chunks=(), permissions_per_prompt=1, hang_prompt=True)
+        with patch("acp_api.consultar_hermes", side_effect=slow_hermes), _spawn(agent):
+            controller = OpenCodeRPCController("x")
+            run_task = asyncio.create_task(controller.run())
+            await asyncio.wait_for(entered_audit.wait(), timeout=2.0)
+            agent.emit(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "drenado-en-vuelo"},
+                        },
+                    },
+                }
+            )
+            await asyncio.sleep(0.02)
+            assert controller.respuesta_final == "drenado-en-vuelo"
+            release_audit.set()
+            await asyncio.sleep(0.02)
+            prompt_id = agent.requests("session/prompt")[0]["id"]
+            agent.emit({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+            assert await asyncio.wait_for(run_task, timeout=2.0) == "drenado-en-vuelo"
+
+
+class TestResolveWorkdir:
+    def test_rutas_validas(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OPENCODE_WORKSPACE", "/workspace")
+        assert acp_api.resolve_workdir(None) == "/workspace"
+        assert acp_api.resolve_workdir("api/v1") == "/workspace/api/v1"
+        assert acp_api.resolve_workdir("/workspace/sub") == "/workspace/sub"
+
+    @pytest.mark.parametrize(
+        "workdir_invalido",
+        ["", "   ", "../etc", "../../root", "/etc/passwd", "/workspace-evil", "sub\x00dir", "sub\ndir"],
+    )
+    def test_rechaza_escape_o_control(self, monkeypatch: pytest.MonkeyPatch, workdir_invalido: str) -> None:
+        monkeypatch.setenv("OPENCODE_WORKSPACE", "/workspace")
+        with pytest.raises(ValueError):
+            acp_api.resolve_workdir(workdir_invalido)

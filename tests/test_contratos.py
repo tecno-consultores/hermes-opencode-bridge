@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from mcp import types
 
 import acp_api
 from acp_api import OpenCodeRPCController, ejecutar_tarea_opencode
@@ -19,7 +20,7 @@ from tests.fakes import TOOL_CALL, FakeOpenCode
 
 pytestmark = pytest.mark.unit
 
-TOKEN = "token-de-prueba-0123456789abcdef"
+TOKEN = "fake-token-prueba-0123456789abcdef"
 
 
 def _spawn(agent: FakeOpenCode) -> Any:
@@ -394,15 +395,23 @@ class TestContratoHTTP:
                 "instruction": {
                     "type": "string",
                     "description": "Instrucciones detalladas, paso a paso, para OpenCode.",
-                }
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": (
+                        "Subdirectorio opcional de trabajo confinado bajo OPENCODE_WORKSPACE "
+                        "(por defecto usa la raíz de OPENCODE_WORKSPACE)."
+                    ),
+                },
             },
             "required": ["instruction"],
+            "additionalProperties": False,
         }
 
     @pytest.mark.asyncio
     async def test_logs_de_handle_call_tool(self, caplog: pytest.LogCaptureFixture) -> None:
         caplog.set_level(logging.INFO, logger="acp_api")
-        params = acp_api.types.CallToolRequestParams(name="delegar_a_opencode", arguments={"instruction": "x"})
+        params = types.CallToolRequestParams(name="delegar_a_opencode", arguments={"instruction": "x"})
         with patch("acp_api.ejecutar_tarea_opencode", new=AsyncMock(return_value="ok")):
             result = await acp_api.handle_call_tool(None, params)
         assert result.is_error is not True
@@ -415,7 +424,7 @@ class TestContratoHTTP:
         result = acp_api._tool_error("m")
         assert result.is_error is True
         assert result.content[0].type == "text"
-        assert result.content[0].text == "m"  # type: ignore[union-attr]
+        assert result.content[0].text == "m"
 
     def test_401_exacto(self, caplog: pytest.LogCaptureFixture) -> None:
         response = TestClient(acp_api.app).get("/mcp/sse")

@@ -8,8 +8,26 @@ lugar: `__version__` en `acp_api.py` (leída dinámicamente por `pyproject.toml`
 
 ## [Unreleased]
 
+### Seguridad
+- **Pre-filtro determinista *deny-fast*** (`ACP_PREFILTER_ENABLED=true` por defecto): bloquea en `< 1 ms` accesos directos a `docker.sock`, secretos críticos del sistema (`/etc/shadow`, `/etc/sudoers`, `~/.ssh/*`, `/proc/*/environ`) y comandos destructivos sobre rutas raíz antes de consultar al auditor Hermes.
+- **Confinamiento de `workdir` y exclusión mutua por subdirectorio**: validación con `NFKC`, rechazo de caracteres de control, resolución canónica bajo `OPENCODE_WORKSPACE` (`Path.resolve()` + `is_relative_to`) y `asyncio.Lock` por directorio combinado con `MAX_CONCURRENT_TASKS` en `app.state`.
+- **Endurecimiento de Compose y registro MCP**: puertos de `hermes` enlazados a `${HBIND:-127.0.0.1}` por defecto, montaje de `/var/run/docker.sock` (+ `group_add`) desactivado/comentado en `docker-compose.yml`, y flujo principal de auto-registro migrado a Streamable HTTP (`/mcp`) con cabecera `Authorization: Bearer` (conservando `/mcp/sse` y `?token=` por retrocompatibilidad).
+- **Cabeceras OSHP, límite de cuerpo SSE y CI inmutable**: middleware ASGI con cabeceras OSHP (`nosniff`, `DENY`, `no-store`, `CSP`, supresión de `Server`) y `X-Request-Id` saneado; cuota `MAX_MCP_MESSAGE_BYTES` (`1 MiB`) en `POST /mcp/messages`; todas las GitHub Actions fijadas por SHA de 40 caracteres (`SEC-CI-ACTION-REF`) y generación de SBOM CycloneDX firmado.
+
+### Añadido
+- **Telemetría `/metrics`** en formato texto Prometheus 0.0.4 nativo (métricas RED HTTP con cardinalidad acotada y contadores ACP), protegido con `ACP_API_KEY` por defecto (`METRICS_PUBLIC=true` opcional).
+- **Pirámide completa `FULL_11X`**: suite unitaria de `scripts/mutation_parallel.py` (`tests/test_mutation_parallel.py`), pruebas BATS para scripts Bash (`tests/bash/scripts_qa.bats`), escenarios BDD de caja negra con Karate Labs (`tests/bdd/api_test.feature`), configuración OWASP ZAP (`zap.yaml`), `.trivy.yaml`, `lefthook.yml`, scripts de gobernanza QA-11X y targets canónicos `qa-*` / `certify` en `Makefile`.
+
+### Cambiado
+- **Ciclo de vida dinámico (`lifespan` / `app.state`) y Grado A de complejidad**: inicialización de `httpx.AsyncClient` compartido, semáforo de tareas, candados por `workdir`, métricas y `TransportSecuritySettings` (tanto en `/mcp` como en `/mcp/sse`) dentro de `lifespan`; refactorización íntegra de `acp_api.py` y `scripts/mutation_parallel.py` a **Complejidad Ciclomática Grado A (`CC <= 5`)** e Índice de Mantenibilidad `A`.
+- **Salida multi-turno ACP acotada**: acumulador por turno unido con `"\n\n"` y limitado por `MAX_OUTPUT_CHARS` (`200000` por defecto).
+- **Higiene `Rule Zero` y paridad con `uv.lock`**: `scripts/qa.sh` usa `uv sync --frozen --extra dev` en `/tmp/venv`, `tox.ini` usa `toxworkdir = /tmp/.tox` e incluye `scripts/` y `tests/` bajo `ruff`, `mypy --strict` y `radon`, y `limpieza.sh` sanea permisos sin `sudo` mediante contenedor Alpine efímero.
+
 ### Corregido
-- **CI (GitHub Actions)**: se fija `aquasecurity/trivy-action` por SHA de commit (`v0.36.0`, las etiquetas sin prefijo `v` como `0.28.0` fueron retiradas por Aqua Security) y se refuerzan `BUILD_DATE` en `pull_request` y el *smoke test*.
+- **Canal ACP sin bloqueo de lectura**: `_handle_agent_request` se despacha en tareas supervisadas y `_write` serializa escrituras sobre `stdin` con `asyncio.Lock`, impidiendo que una auditoría HTTP lenta en Hermes congele `_read_loop`.
+- **Orquestador de mutación paralelo**: `scripts/mutation_parallel.py` drena `proc.communicate()` concurrentemente con `ThreadPoolExecutor` para evitar bloqueos de tubería con múltiples *shards*.
+- **Prueba de integración real (`tests/test_integracion.py`)**: exige `decision == "rejected"` (con `ACP_PREFILTER_ENABLED=false`) en lugar de aceptar `"approved"` como falso positivo ante una acción destructiva.
+- **CI (GitHub Actions)**: se fijan todas las acciones por SHA de commit (`checkout`, `setup-buildx-action`, `build-push-action`, `trivy-action`), se añade `-T` a `docker compose run --rm -T`, se incorpora `workflow_dispatch` para DAST/Locust y se refuerzan `BUILD_DATE` y el *smoke test*.
 
 ## [1.6.0] - 2026-11-14
 

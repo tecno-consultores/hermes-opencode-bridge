@@ -19,16 +19,26 @@ def entorno_limpio(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "HERMES_SECURITY_PROMPT",
         "HERMES_MODEL",
         "HERMES_TIMEOUT",
+        "ACP_PREFILTER_ENABLED",
         "OPENCODE_CONTAINER",
         "OPENCODE_WORKSPACE",
         "OPENCODE_TASK_TIMEOUT",
         "MAX_FEEDBACK_ROUNDS",
         "MAX_CONCURRENT_TASKS",
+        "MAX_OUTPUT_CHARS",
+        "MAX_MCP_MESSAGE_BYTES",
         "MCP_ALLOWED_HOSTS",
         "ACP_ENABLE_DOCS",
+        "METRICS_PUBLIC",
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("ACP_API_KEY", "token-de-prueba-0123456789abcdef")
+    monkeypatch.setenv("ACP_API_KEY", "fake-token-prueba-0123456789abcdef")
     acp_api._task_semaphore = None
+    acp_api._task_semaphore_loop = None
+    acp_api._fallback_workdir_locks.clear()
+    acp_api._default_metrics = acp_api.MetricsCollector()
     yield
     acp_api._task_semaphore = None
+    acp_api._task_semaphore_loop = None
+    acp_api._fallback_workdir_locks.clear()
+    acp_api._default_metrics = acp_api.MetricsCollector()

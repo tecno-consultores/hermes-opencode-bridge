@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+# Excepción acotada por PURL y ruta para dependencia transitiva exclusiva de dev en Python 3.10:
+# filelock >= 4.2.0 exige Python >= 3.11 (uv.lock ya fija filelock 4.2.12 para Python >= 3.11),
+# no forma parte de la imagen de producción (Dockerfile usa --no-dev) y pip-audit corre en Python 3.13.
+vulnerabilities:
+  - id: CVE-2026-112940
+    paths:
+      - "uv.lock"
+    purls:
+      - "pkg:pypi/filelock@4.1.0"
+    statement: "Dev-only transitive dependency (pip-audit[filecache]) for Python <3.11 marker only; Python >=3.11 uses filelock 4.2.12 and production image excludes dev extras (--no-dev)."
