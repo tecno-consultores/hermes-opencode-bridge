@@ -261,6 +261,30 @@ class TestEjecutarTarea:
         assert max_mismo_dir == 1
         assert max_totales == 2
 
+    @pytest.mark.asyncio
+    async def test_mismo_workspace_por_defecto_y_punto_se_serializan(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Regresión §1.4 / Decision #5: workdir=None y workdir='.' apuntan a /workspace y no pueden solaparse."""
+        monkeypatch.setenv("MAX_CONCURRENT_TASKS", "3")
+        en_vuelo = 0
+        max_solapados = 0
+
+        async def fake_run(self: OpenCodeRPCController) -> str:
+            nonlocal en_vuelo, max_solapados
+            en_vuelo += 1
+            max_solapados = max(max_solapados, en_vuelo)
+            await asyncio.sleep(0.02)
+            en_vuelo -= 1
+            return self.workspace
+
+        monkeypatch.setattr(OpenCodeRPCController, "run", fake_run)
+        salidas = await asyncio.gather(
+            ejecutar_tarea_opencode("t-none-1"),
+            ejecutar_tarea_opencode("t-none-2"),
+            ejecutar_tarea_opencode("t-dot", workdir="."),
+        )
+        assert list(salidas) == ["/workspace", "/workspace", "/workspace"]
+        assert max_solapados == 1
+
 
 class TestMultiTurnoYNoBloqueo:
     @pytest.mark.asyncio
@@ -319,6 +343,25 @@ class TestMultiTurnoYNoBloqueo:
             prompt_id = agent.requests("session/prompt")[0]["id"]
             agent.emit({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
             assert await asyncio.wait_for(run_task, timeout=2.0) == "drenado-en-vuelo"
+
+    @pytest.mark.asyncio
+    async def test_write_broken_pipe_se_traduce_a_acperror_sin_fugas(self) -> None:
+        """BrokenPipeError en stdin.drain debe convertirse en ACPError y limpiar _pending / _agent_tasks."""
+        ctrl = OpenCodeRPCController("x")
+        stdin = MagicMock()
+        stdin.drain = AsyncMock(side_effect=BrokenPipeError("tubería rota"))
+        proc = MagicMock()
+        proc.stdin = stdin
+        ctrl.process = proc
+
+        with pytest.raises(ACPError, match="canal ACP"):
+            await ctrl.request("initialize", {})
+        assert ctrl._pending == {}
+
+        # En tarea supervisada de permiso, el ACPError se suprime sin dejar excepciones huérfanas.
+        await ctrl.handle_message({"jsonrpc": "2.0", "id": 77, "method": "fs/read_text_file", "params": {}})
+        await asyncio.gather(*tuple(ctrl._agent_tasks))
+        assert ctrl._agent_tasks == set()
 
 
 class TestResolveWorkdir:

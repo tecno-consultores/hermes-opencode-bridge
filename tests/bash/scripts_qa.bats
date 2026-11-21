@@ -31,6 +31,17 @@ EOF
   export CLEANUP_WORKDIR="${TEST_REPO}"
   export QA_WORKDIR="${TEST_REPO}"
   export QA_VENV_ACTIVATE="${TEST_REPO}/fake_activate"
+  export QA_KCOV_TMP="${TEST_REPO}"
+  export QA_KCOV_OUT="${TEST_REPO}/kcov-out"
+
+  cat >"${TEST_REPO}/mockbin/kcov" <<'EOF'
+#!/usr/bin/env bash
+out="${*: -2:1}"
+mkdir -p "${out}/run-bats.sh"
+printf '<!DOCTYPE coverage>\n<coverage line-rate="1.0"></coverage>\n' >"${out}/run-bats.sh/cobertura.xml"
+printf '{"percent_covered":"100.00"}\n' >"${out}/run-bats.sh/coverage.json"
+EOF
+  chmod +x "${TEST_REPO}/mockbin/kcov"
 }
 
 teardown() {
@@ -60,7 +71,15 @@ teardown() {
   [ -f "${TEST_REPO}/.agents/.qa-evidence.json" ]
 }
 
-@test "limpieza.sh --deep --quiet purga .qa-evidence.json de forma silenciosa" {
+@test "limpieza.sh --deep --quiet purga .qa-evidence.json y cubre fallback de docker compose" {
+  cat >"${TEST_REPO}/mockbin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [ "${2:-}" = "--profile" ]; then
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "${TEST_REPO}/mockbin/docker"
   touch "${TEST_REPO}/.agents/.qa-evidence.json"
   run bash "${REPO_ROOT}/limpieza.sh" --deep --quiet
   [ "$status" -eq 0 ]
@@ -69,7 +88,7 @@ teardown() {
 }
 
 @test "scripts/qa.sh ejecuta todas las fases válidas y valida puertas Radon" {
-  for stage in tox lint unit contracts sast mutation load fuzz all; do
+  for stage in tox lint unit bats contracts sast mutation load fuzz all; do
     run bash "${REPO_ROOT}/scripts/qa.sh" "${stage}"
     [ "$status" -eq 0 ]
   done

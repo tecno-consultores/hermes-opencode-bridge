@@ -181,12 +181,18 @@ def collect(shard: Shard, workdir: Path, output: str, totals: Totals) -> bool:
 
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
-    return int(raw) if raw else default
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
 
 
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
-    return float(raw) if raw else default
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
 
 
 def load_config() -> MutationConfig:
@@ -204,18 +210,29 @@ def _communicate_proc(item: tuple[Shard, Path, subprocess.Popen[str]]) -> tuple[
     return shard, workdir, output
 
 
+def _cleanup_procs(running: list[tuple[Shard, Path, subprocess.Popen[str]]]) -> None:
+    for _, _, proc in running:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+
 def run_shards(shards: list[Shard], children: int) -> tuple[Totals, bool]:
     totals = Totals()
     if not shards:
         return totals, False
     base = Path(tempfile.mkdtemp(prefix="mutmut-shards-"))
+    running: list[tuple[Shard, Path, subprocess.Popen[str]]] = []
     try:
-        running = [(s, base / f"shard-{s.index}", launch(s, base / f"shard-{s.index}", children)) for s in shards]
+        for shard in shards:
+            wd = base / f"shard-{shard.index}"
+            running.append((shard, wd, launch(shard, wd, children)))
         with ThreadPoolExecutor(max_workers=len(running)) as pool:
             drained = list(pool.map(_communicate_proc, running))
         outcomes = [collect(shard, wd, out, totals) for shard, wd, out in drained]
         return totals, all(outcomes)
     finally:
+        _cleanup_procs(running)
         shutil.rmtree(base, ignore_errors=True)
 
 

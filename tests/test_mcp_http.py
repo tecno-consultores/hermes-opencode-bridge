@@ -33,6 +33,11 @@ def _params(name: str, arguments: dict[str, Any] | None) -> types.CallToolReques
     return types.CallToolRequestParams(name=name, arguments=arguments)
 
 
+def _first_text(result: types.CallToolResult) -> str:
+    assert isinstance(result.content[0], types.TextContent)
+    return result.content[0].text
+
+
 # ------------------------------------------------------------ MCP (SDK real)
 class TestServidorMCP:
     @pytest.mark.asyncio
@@ -61,9 +66,9 @@ class TestServidorMCP:
         assert ok_res.is_error is not True
         ejecutar.assert_awaited_once_with("compila", "backend")
         assert bad_type.is_error is True
-        assert "cadena de texto" in bad_type.content[0].text  # type: ignore[union-attr]
+        assert "cadena de texto" in _first_text(bad_type)
         assert bad_escape.is_error is True
-        assert "escapa" in bad_escape.content[0].text  # type: ignore[union-attr]
+        assert "escapa" in _first_text(bad_escape)
 
     @pytest.mark.asyncio
     async def test_list_tools_directo(self) -> None:
@@ -74,21 +79,21 @@ class TestServidorMCP:
     async def test_herramienta_desconocida(self) -> None:
         result = await handle_call_tool(None, _params("falsa", {"instruction": "x"}))
         assert result.is_error is True
-        assert "Herramienta desconocida" in result.content[0].text  # type: ignore[union-attr]
+        assert "Herramienta desconocida" in _first_text(result)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("arguments", [None, {}, {"instruction": "   "}, {"instruction": 5}])
     async def test_instruccion_obligatoria(self, arguments: dict[str, Any] | None) -> None:
         result = await handle_call_tool(None, _params(TOOL_NAME, arguments))
         assert result.is_error is True
-        assert "obligatoria" in result.content[0].text  # type: ignore[union-attr]
+        assert "obligatoria" in _first_text(result)
 
     @pytest.mark.asyncio
     async def test_error_de_ejecucion_se_devuelve_como_is_error(self) -> None:
         with patch("acp_api.ejecutar_tarea_opencode", new=AsyncMock(side_effect=RuntimeError("Fallo Docker"))):
             result = await handle_call_tool(None, _params(TOOL_NAME, {"instruction": "x"}))
         assert result.is_error is True
-        assert result.content[0].text == "Status: Error. RuntimeError: Fallo Docker"  # type: ignore[union-attr]
+        assert _first_text(result) == "Status: Error. RuntimeError: Fallo Docker"
 
     def test_nombre_y_version(self) -> None:
         assert mcp_server.name == "acp-orchestrator"

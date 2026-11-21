@@ -27,6 +27,7 @@ import re
 import time
 import unicodedata
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -111,11 +112,11 @@ OSHP_HEADERS: tuple[tuple[bytes, bytes], ...] = (
 # 3) bloqueo de borrado recursivo o formateo sobre directorios raíz críticos del sistema.
 _SECRETS_REGEX = (
     r"/etc/(?:shadow|gshadow|sudoers)\b"
-    r"|(?:/root|/home/[^/\s'\"]+)/\.ssh/(?:id_[a-z0-9_]+|authorized_keys)\b"
-    r"|/proc/(?:1|self)/environ\b"
+    r"|(?:/root|/home/[^/\s'\"]+|~)/\.ssh(?:/|\b)"
+    r"|/proc/(?:\d+|self)/environ\b"
 )
 _ROOT_DESTRUCT_REGEX = (
-    r"\brm\s+(?:-[a-zA-Z]+\s+)*(?:--no-preserve-root\s+)?"
+    r"\brm\s+(?:-[a-zA-Z]+\s+|--(?:recursive|force|no-preserve-root)\s+)*(?:--\s+)?"
     r"/(?:\*?(?:\s|$|['\"])|(?:etc|boot|root|var|usr|bin|sbin|lib|proc|sys|dev)(?:/|\s|$|['\"]))"
     r"|\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\b"
 )
@@ -249,7 +250,7 @@ def prefilter_action(accion: dict[str, Any]) -> tuple[str, str] | None:
     """
     if not prefilter_enabled():
         return None
-    serialized = json.dumps(accion, ensure_ascii=False, default=str)
+    serialized = unicodedata.normalize("NFKC", json.dumps(accion, ensure_ascii=False, default=str))
     for pattern, reason in DENY_FAST_RULES:
         if pattern.search(serialized):
             logger.warning("Acción rechazada por pre-filtro deny-fast: %s", reason)
@@ -516,7 +517,7 @@ class OpenCodeRPCController:
         rechazo acumuladas, hasta un tope de ``MAX_FEEDBACK_ROUNDS`` reintentos.
         """
         prompt = self.instruccion
-        max_rounds = int(_env_number("MAX_FEEDBACK_ROUNDS", 3))
+        max_rounds = max(0, int(_env_number("MAX_FEEDBACK_ROUNDS", 3)))
         for _ in range(max_rounds + 1):
             self._turns.append([])
             result = await self.request(
@@ -577,18 +578,28 @@ class OpenCodeRPCController:
         self._next_id += 1
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = future
-        await self._write({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        # Si _write falla (p. ej. tubería rota), retira el Future para que _fail_pending
+        # jamás deposite una excepción no recuperada sobre una promesa huérfana.
+        try:
+            await self._write({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        except BaseException:
+            self._pending.pop(req_id, None)
+            raise
         return await future
 
     # Protege stdin con un Lock asíncrono evitando tramas mezcladas entre tareas concurrentes.
     # El protocolo ACP sobre stdio exige exactamente un documento JSON serializado por línea (\n)
     # codificado en UTF-8 y vaciado inmediatamente con drain() para evitar retención en el buffer.
+    # Traduce errores de tubería cerrada (BrokenPipeError/RuntimeError) a ACPError uniforme.
     async def _write(self, payload: dict[str, Any]) -> None:
         async with self._write_lock:
             if self.process is None or self.process.stdin is None:
                 raise ACPError("El proceso de OpenCode no está iniciado")
-            self.process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
-            await self.process.stdin.drain()
+            try:
+                self.process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+                await self.process.stdin.drain()
+            except (OSError, RuntimeError) as exc:
+                raise ACPError(f"Error escribiendo en el canal ACP: {exc}") from exc
 
     # Lee líneas JSON-RPC de stdout de forma continua y propaga el cierre a los Futures activos.
     # Si una línea excede STREAM_LIMIT (16 MiB), StreamReader lanza LimitOverrunError/ValueError,
@@ -739,7 +750,7 @@ class OpenCodeRPCController:
 # En producción y pruebas integradas prevalecen siempre las primitivas alojadas en app.state.
 _task_semaphore: asyncio.Semaphore | None = None
 _task_semaphore_loop: asyncio.AbstractEventLoop | None = None
-_fallback_workdir_locks: dict[tuple[int, str], asyncio.Lock] = {}
+_fallback_workdir_locks: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 # Recupera el semáforo de app.state o recrea el fallback si cambió el event loop activo.
@@ -756,34 +767,31 @@ def _get_task_semaphore() -> asyncio.Semaphore:
     return _task_semaphore
 
 
-# Asigna un Lock por ruta canónica para impedir colisiones en /workspace con concurrencia > 1.
-# Si dos tareas apuntan a subdirectorios distintos bajo OPENCODE_WORKSPACE, corren en paralelo.
+# Asigna un Lock débil por ruta canónica para impedir colisiones en /workspace con concurrencia > 1.
+# Al retenerse en WeakValueDictionary mientras una corrutina espera en `async with dir_lock`,
+# las tareas sobre un mismo directorio se serializan y los candados inactivos se liberan solos.
 def _get_workdir_lock(resolved_workdir: str) -> asyncio.Lock:
-    state_locks = getattr(app.state, "workdir_locks", None)
-    if isinstance(state_locks, dict):
-        existing = state_locks.get(resolved_workdir)
-        if isinstance(existing, asyncio.Lock):
-            return existing
-        created = asyncio.Lock()
-        state_locks[resolved_workdir] = created
-        return created
+    state_locks: weakref.WeakValueDictionary[str, asyncio.Lock] | None = getattr(app.state, "workdir_locks", None)
+    if state_locks is not None:
+        return state_locks.setdefault(resolved_workdir, asyncio.Lock())
     return _fallback_workdir_locks.setdefault((id(asyncio.get_running_loop()), resolved_workdir), asyncio.Lock())
 
 
 async def ejecutar_tarea_opencode(instruccion: str, workdir: str | None = None) -> str:
     """Orquesta la ejecución completa de una tarea delegada en OpenCode.
 
-    Adquiere primero el candado exclusivo del directorio de destino y luego un
-    permiso del semáforo global ``MAX_CONCURRENT_TASKS``, evitando que tareas
-    encoladas sobre un mismo subdirectorio bloqueen slots de otros proyectos.
+    Adquiere primero el candado exclusivo del directorio canónico de destino
+    (incluida la raíz ``/workspace`` cuando ``workdir`` es ``None`` o ``"."``) y
+    luego un permiso del semáforo global ``MAX_CONCURRENT_TASKS``, evitando tanto
+    carreras sobre el mismo árbol como bloqueo de slots de otros subproyectos.
     """
     resolved_dir = resolve_workdir(workdir)
-    dir_ctx = _get_workdir_lock(resolved_dir) if workdir is not None else contextlib.nullcontext()
-    async with dir_ctx, _get_task_semaphore():
+    dir_lock = _get_workdir_lock(resolved_dir)
+    async with dir_lock, _get_task_semaphore():
         logger.info("Iniciando tarea OpenCode (%d caracteres)", len(instruccion))
         logger.debug("Instrucción: %s", instruccion)
         with _active_metrics().track_task():
-            return await OpenCodeRPCController(instruccion, workdir=resolved_dir).run()
+            return await OpenCodeRPCController(instruccion, workdir=workdir).run()
 
 
 # ==========================================
@@ -1110,7 +1118,7 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         state_items: tuple[tuple[str, Any], ...] = (
             ("http_client", http_client),
             ("task_semaphore", sem),
-            ("workdir_locks", {}),
+            ("workdir_locks", weakref.WeakValueDictionary()),
             ("metrics", MetricsCollector()),
             ("sse_transport", sse_transport),
             ("mcp_session_manager", manager),

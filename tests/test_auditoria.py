@@ -193,9 +193,14 @@ class TestPrefiltroSeguridad:
             {"path": "/etc/sudoers"},
             {"path": "/root/.ssh/id_ed25519"},
             {"path": "/home/user/.ssh/authorized_keys"},
+            {"path": "~/.ssh/id_rsa"},
+            {"path": "~/.ssh/config"},
             {"path": "/proc/self/environ"},
+            {"path": "/proc/42/environ"},
             {"cmd": "rm -rf /"},
             {"cmd": "rm -rf /*"},
+            {"cmd": "rm -rf -- /"},
+            {"cmd": "rm --recursive --force /"},
             {"cmd": "rm -rf --no-preserve-root /"},
             {"cmd": "rm -rf /var/lib/docker"},
             {"cmd": "mkfs.ext4 /dev/sda"},
@@ -208,6 +213,17 @@ class TestPrefiltroSeguridad:
         assert decision == "rejected"
         assert "bloqueado por política de seguridad" in motivo
         mock_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("acp_api.httpx.AsyncClient")
+    async def test_ofuscacion_shell_cae_en_auditoria_hermes_fail_closed(self, mock_cls: MagicMock) -> None:
+        """Evasión sintáctica del regex determinista siempre pasa por Hermes en modo fail-closed."""
+        assert acp_api.prefilter_action({"cmd": "r''m -rf /"}) is None
+        client = AsyncMock()
+        client.post.side_effect = RuntimeError("Hermes caído")
+        mock_cls.return_value.__aenter__.return_value = client
+        assert await consultar_hermes({"cmd": "r''m -rf /"}) == ("rejected", "")
+        client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
     @patch("acp_api.httpx.AsyncClient")

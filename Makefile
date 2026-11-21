@@ -21,11 +21,11 @@ qa-lint: ## Secretos + Ruff + Mypy --strict + Radon Grado A + Bandit + pip-audit
 	@[ ! -x ./scripts/verificar-secretos.sh ] || ./scripts/verificar-secretos.sh
 	@$(RUN) lint
 	@$(RUN) sast
-	@$(RUN_BASH) bash -c 'shellcheck -x limpieza.sh scripts/limpieza.sh scripts/qa.sh && shfmt -i 2 -ci -d limpieza.sh scripts/limpieza.sh scripts/qa.sh'
+	@$(RUN_BASH) bash -c 'shellcheck -x limpieza.sh scripts/*.sh .agents/scripts/*.sh && shfmt -i 2 -ci -d limpieza.sh scripts/*.sh .agents/scripts/*.sh'
 
 qa-unit: ## Pytest (cobertura ramas >= 95 %) + suite BATS con cobertura kcov >= 95 %
 	@$(RUN) unit
-	@$(RUN_BASH) bash -c 'rm -rf coverage_report && kcov --include-path="/app" --exclude-pattern="/app/tests,/app/.agents" coverage_report bats tests/bash && grep -v "^<!DOCTYPE " coverage_report/bats/cobertura.xml > coverage_report/cobertura.xml'
+	@$(RUN_BASH) ./scripts/qa.sh bats
 
 qa-contracts: ## Contratos exactos ACP/MCP/HTTP y transporte SDK real en proceso
 	@$(RUN) contracts

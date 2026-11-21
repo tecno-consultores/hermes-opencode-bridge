@@ -46,8 +46,9 @@ fase_lint() {
 
 fase_unit() {
   venv
+  mkdir -p .agents/.cache/coverage && chmod 700 .agents/.cache
   pytest --import-mode=importlib -p no:cacheprovider --cov --cov-fail-under=95 \
-    --cov-report=term-missing --cov-report=xml:/app/coverage.xml
+    --cov-report=term-missing --cov-report=xml:/app/.agents/.cache/coverage/python.xml
 }
 
 fase_contracts() {
@@ -82,10 +83,33 @@ fase_tox() {
   uvx --with tox-uv tox --workdir /tmp/.tox
 }
 
+fase_bats() {
+  local kcov_tmp="${QA_KCOV_TMP:-/tmp}"
+  local kcov_out="${QA_KCOV_OUT:-/tmp/kcov-out}"
+  cat >"${kcov_tmp}/kcov-env.sh" <<'EOF'
+if [ -n "${KCOV_BASH_XTRACEFD:-}" ] && [[ "${0:-}" == /app/* ]]; then
+  PS4='kcov@${BASH_SOURCE}@${LINENO}@'
+  BASH_XTRACEFD="${KCOV_BASH_XTRACEFD}"
+  set -x
+fi
+EOF
+  printf '#!/usr/bin/env bash\nexport BASH_ENV="%s/kcov-env.sh"\nexec bats tests/bash\n' "${kcov_tmp}" >"${kcov_tmp}/run-bats.sh"
+  chmod +x "${kcov_tmp}/run-bats.sh"
+  rm -rf "${kcov_out}"
+  kcov --bash-dont-parse-binary-dir --bash-parse-files-in-dir=/app \
+    --include-path=/app/limpieza.sh,/app/scripts/limpieza.sh,/app/scripts/qa.sh \
+    "${kcov_out}" "${kcov_tmp}/run-bats.sh"
+  mkdir -p .agents/.cache/coverage && chmod 700 .agents/.cache
+  grep -v '^<!DOCTYPE ' "${kcov_out}/run-bats.sh/cobertura.xml" >.agents/.cache/coverage/bash.xml
+  python3 -c 'import json, pathlib, sys; pct = float(json.loads(pathlib.Path(sys.argv[1]).read_text())["percent_covered"]); print(f"Cobertura kcov: {pct:.2f}% (umbral >= 95.0%)"); sys.exit(0 if pct >= 95.0 else 1)' \
+    "${kcov_out}/run-bats.sh/coverage.json"
+}
+
 case "${1:-tox}" in
   tox) fase_tox ;;
   lint) fase_lint ;;
   unit) fase_unit ;;
+  bats) fase_bats ;;
   contracts) fase_contracts ;;
   sast) fase_sast ;;
   mutation) fase_mutation ;;
@@ -93,7 +117,7 @@ case "${1:-tox}" in
   fuzz) fase_fuzz ;;
   all) fase_lint && fase_unit && fase_sast ;;
   *)
-    echo "Fase desconocida: $1 (tox|lint|unit|contracts|sast|mutation|load|fuzz|all)" >&2
+    echo "Fase desconocida: $1 (tox|lint|unit|bats|contracts|sast|mutation|load|fuzz|all)" >&2
     exit 2
     ;;
 esac

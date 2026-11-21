@@ -21,17 +21,21 @@ Todas las herramientas se ejecutan en contenedores efímeros sin root:
 
 ```bash
 export HOST_UID=$(id -u) HOST_GID=$(id -g)
-docker compose -f docker-compose.qa.yml run --rm test                         # tox py3.10-3.14
-docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh lint    # ruff + mypy --strict
-docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh unit    # pytest + cobertura >= 95 %
-docker compose -f docker-compose.qa.yml run --rm test ./scripts/qa.sh sast    # bandit + pip-audit
+make qa-lint                                                      # secretos + ruff + mypy --strict + radon + SAST + bash
+make qa-unit                                                      # pytest (>= 95 %) + BATS/kcov (>= 95 %)
+make qa-contracts                                                 # contratos ACP/MCP y SDK mcp.Client en proceso
+make qa-bdd                                                       # escenarios Karate Labs BDD contra API efímera
+make qa-mutation                                                  # mutmut paralelo (MSI >= 80 %)
+docker compose -f docker-compose.qa.yml run --rm -T test          # tox py3.10-3.14 en /tmp/.tox
+make certify                                                      # puerta integral QA-11X (10/10)
 ```
 
 Requisitos de aceptación:
 
-- `ruff check`, `ruff format --check` y `mypy --strict` sin errores.
-- Cobertura de líneas y ramas ≥ 95 % **sin** añadir `# pragma: no cover`.
-- Cada corrección de defecto incluye una prueba de regresión.
+- `ruff check`, `ruff format --check`, `mypy --strict`, `shellcheck` y `shfmt -i 2 -ci` sin errores.
+- Complejidad Ciclomática e Índice de Mantenibilidad Grado A (`Radon CC <= 5`, `MI = A`).
+- Cobertura de líneas y ramas ≥ 95 % **sin** añadir `# pragma: no cover` ni `# type: ignore`.
+- Cada corrección de defecto incluye una prueba de regresión (unitaria, BATS o Karate BDD según corresponda).
 - Si cambia dependencias, regenere `uv.lock` (`uv lock`) en un contenedor.
 
 ## Seguridad

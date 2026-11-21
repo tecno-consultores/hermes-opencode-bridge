@@ -370,7 +370,7 @@ class TestConcurrencia:
             return ""
 
         monkeypatch.setattr(OpenCodeRPCController, "run", fake_run)
-        await asyncio.gather(*(ejecutar_tarea_opencode("t") for _ in range(4)))
+        await asyncio.gather(*(ejecutar_tarea_opencode("t", workdir=f"d-{i}") for i in range(4)))
         assert maximo == esperado
         assert acp_api._get_task_semaphore() is acp_api._get_task_semaphore()
 

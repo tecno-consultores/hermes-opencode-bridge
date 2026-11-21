@@ -70,6 +70,13 @@ class TestEjecucionYRecoleccion:
         assert cfg.children == 6
         assert cfg.min_msi == 85.5
 
+        monkeypatch.setenv("MUTATION_SHARDS", "no-numerico")
+        monkeypatch.setenv("MUTATION_CHILDREN", "")
+        monkeypatch.setenv("MUTATION_MIN_MSI", "invalido")
+        fallback_cfg = mp.load_config()
+        assert fallback_cfg.shards_wanted == 1
+        assert fallback_cfg.min_msi == 80.0
+
     def test_collect_exito_y_fallo_sin_progreso(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         totals = mp.Totals()
         shard = mp.Shard(index=0, patterns=["acp_api.x_f__mutmut_*"], weight=5)
@@ -110,6 +117,17 @@ class TestEjecucionYRecoleccion:
         assert totals.timeout == 1
         assert totals.msi == 100.0
 
+        # Si el lanzamiento de un shard posterior falla, el primer proceso no queda huérfano.
+        orphan = MagicMock()
+        orphan.poll.return_value = None
+        with (
+            patch("scripts.mutation_parallel.launch", side_effect=[orphan, OSError("disco lleno")]),
+            pytest.raises(OSError, match="disco lleno"),
+        ):
+            mp.run_shards([s0, s1], 2)
+        orphan.kill.assert_called_once()
+        orphan.communicate.assert_called_once()
+
     def test_main_puerta_msi(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
         monkeypatch.setenv("MUTATION_MIN_MSI", "90")
         good = mp.Totals(killed=9, survived=1, pending=["acp_api.x_a__mutmut_1: survived"])
@@ -124,6 +142,5 @@ class TestEjecucionYRecoleccion:
         with (
             patch("scripts.mutation_parallel.mutable_functions", return_value=[("p", 5)]),
             patch("scripts.mutation_parallel.run_shards", return_value=(bad, True)),
-            patch("scripts.mutation_parallel.sys.exit", side_effect=SystemExit(1)),
         ):
             assert mp.main() == 1

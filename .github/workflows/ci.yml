@@ -30,7 +30,7 @@ jobs:
       - name: ShellCheck, shfmt y BATS (scripts Bash)
         run: |
           docker compose -f docker-compose.qa.yml --profile bash run --rm -T qa-bash \
-            bash -c "shellcheck -x limpieza.sh scripts/limpieza.sh scripts/qa.sh && shfmt -i 2 -ci -d limpieza.sh scripts/limpieza.sh scripts/qa.sh && bats tests/bash"
+            bash -c "shellcheck -x limpieza.sh scripts/*.sh .agents/scripts/*.sh && shfmt -i 2 -ci -d limpieza.sh scripts/*.sh .agents/scripts/*.sh && bats tests/bash"
       - name: Matriz tox py3.10-3.14 (Ruff + Mypy strict + Radon Grado A + Pytest >= 95 %)
         run: docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh tox
       - name: SAST (Bandit + pip-audit sobre uv.lock)

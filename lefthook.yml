@@ -59,11 +59,15 @@ pre-commit:
       run: bash -c 'if [ ! -f docker-compose.qa.yml ]; then exit 0; fi; docker compose -f docker-compose.qa.yml run --rm -T -u "$(id -u):$(id -g)" qa-bash bash -c '\''shellcheck -x "$@" && shfmt -i 2 -ci -d "$@"'\'' _ "$@"' _ {staged_files}
 
     repo-bash-lint:
-      glob: "{scripts/*.sh,.agents/scripts/*.sh,instalar-hooks.sh,*/limpieza.sh,mcp-server/example/verify-v2.sh}"
+      glob: "{limpieza.sh,scripts/*.sh,.agents/scripts/*.sh,instalar-hooks.sh,*/limpieza.sh,mcp-server/example/verify-v2.sh}"
       run: docker run --rm --network none -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$(pwd):/repo:ro" -w /repo sinfallas/base-bash-qa@sha256:2d1f579e20ef384e85da839304dbae2d28231fcdc893c21cbe79861b44d675a7 bash -c 'shellcheck -x "$@" && shfmt -i 2 -ci -d "$@"' _ {staged_files}
 
+    app-python-lint:
+      glob: "{acp_api.py,locustfile.py,scripts/*.py,tests/**/*.py}"
+      run: bash -c 'if [ ! -f docker-compose.qa.yml ] || [ ! -x scripts/qa.sh ]; then exit 0; fi; HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose -f docker-compose.qa.yml run --rm -T test ./scripts/qa.sh lint'
+
     repo-python-lint:
-      glob: "{.agents/scripts/*.py,scripts/*.py,tests/**/*.py,vibe-rescue/**/*.py,ai-evals/**/*.py}"
+      glob: "{.agents/scripts/*.py,vibe-rescue/**/*.py,ai-evals/**/*.py}"
       run: docker run --rm --network none -u "$(id -u):$(id -g)" -e HOME=/tmp -e RUFF_CACHE_DIR=/tmp/ruff-cache -e PYTHONDONTWRITEBYTECODE=1 -e MYPYPATH=/app/.agents/scripts:/app/ai-evals:/app/vibe-rescue -v "$(pwd):/app:ro" -w /app sinfallas/base-python-uv:3.15@sha256:b5323179c6278cef2775d870fdfb4628f19ec2567430de8774889867961018c4 bash -c 'ruff check --select E,F,W,I,UP,B,C901,FLY --config "lint.mccabe.max-complexity=5" "$@" && mypy --strict --cache-dir=/tmp/mypy "$@"' _ {staged_files}
 
     mcp-lint:
