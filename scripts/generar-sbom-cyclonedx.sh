@@ -73,7 +73,7 @@ docker run --rm \
   /workspace
 
 ABS_OUTPUT="${REPO_ROOT}/${OUTPUT_FILE}"
-PY_IMAGE_NAME="${QA_PYTHON_IMAGE:-sinfallas/base-python-uv:3.15@sha256:b5323179c6278cef2775d870fdfb4628f19ec2567430de8774889867961018c4}"
+PY_IMAGE_NAME="${QA_PYTHON_IMAGE:-sinfallas/base-python-uv:3.15@sha256:c0603e722bf7883c880ceba441423a2e790203300e686b86bd54ba7c101098e2}"
 if [ -f "${ABS_OUTPUT}" ]; then
   DOCKER_ENV_ARGS=()
   if [ -n "${QA11X_ATTESTATION_KEY:-}" ]; then

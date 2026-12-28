@@ -75,7 +75,7 @@ services:
     command: ["./scripts/qa.sh", "tox"]
 
   qa-bash:
-    image: sinfallas/base-bash-qa@sha256:2d1f579e20ef384e85da839304dbae2d28231fcdc893c21cbe79861b44d675a7
+    image: sinfallas/base-bash-qa@sha256:2ee1b67c7ce5ec9e1c323efd33f72fa3fda1fda8f6a02d5b4ede00f339d29178
     container_name: acp_qa_bash
     hostname: qa_bash
     pull_policy: missing
